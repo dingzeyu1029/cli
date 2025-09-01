@@ -11,6 +11,7 @@ import (
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/ghinstance"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/spf13/cobra"
@@ -66,9 +67,20 @@ func NewCmdSyncGitConfig(f *cmdutil.Factory, runF func(*SyncGitConfigOptions) er
 		},
 	}
 
-	cmd.Flags().StringVarP(&opts.Hostname, "hostname", "h", "", "The GitHub host to sync from")
+	cmd.Flags().StringVarP(&opts.Hostname, "hostname", "h", "", "The hostname of the GitHub instance to sync from")
 	cmd.Flags().BoolVarP(&opts.Global, "global", "g", true, "Update global Git configuration")
-	cmd.Flags().BoolVar(&opts.Global, "local", false, "Update local repository Git configuration")
+	localFlag := cmd.Flags().BoolP("local", "l", false, "Update local repository Git configuration")
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		if *localFlag {
+			opts.Global = false
+		}
+		if opts.Hostname != "" {
+			if err := ghinstance.HostnameValidator(opts.Hostname); err != nil {
+				return fmt.Errorf("error validating hostname %q: %w", opts.Hostname, err)
+			}
+		}
+		return nil
+	}
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 
 	return cmd
@@ -86,7 +98,13 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 	}
 
 	if hostname == "" {
-		return fmt.Errorf("no authenticated GitHub hosts found. Run `gh auth login` first")
+		cs := opts.IO.ColorScheme()
+		fmt.Fprintf(
+			opts.IO.ErrOut,
+			"You are not logged into any GitHub hosts. Run %s to authenticate.\n",
+			cs.Bold("gh auth login"),
+		)
+		return cmdutil.SilentError
 	}
 
 	httpClient, err := opts.HttpClient()
@@ -134,7 +152,6 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 	}
 
 	cs := opts.IO.ColorScheme()
-	stderr := opts.IO.ErrOut
 
 	// Determine scope flag
 	scopeFlag := "--global"
@@ -155,10 +172,10 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to set git user.name: %w", err)
 		}
-		fmt.Fprintf(stderr, "%s Set %s Git config user.name to %s\n", 
+		fmt.Fprintf(opts.IO.ErrOut, "%s Set %s Git config user.name to %s\n", 
 			cs.SuccessIcon(), scopeDesc, cs.Bold(name))
 	} else {
-		fmt.Fprintf(stderr, "%s No name found in GitHub profile, skipping user.name\n", 
+		fmt.Fprintf(opts.IO.ErrOut, "%s No name found in GitHub profile, skipping user.name\n", 
 			cs.WarningIcon())
 	}
 
@@ -171,15 +188,15 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to set git user.email: %w", err)
 		}
-		fmt.Fprintf(stderr, "%s Set %s Git config user.email to %s\n", 
+		fmt.Fprintf(opts.IO.ErrOut, "%s Set %s Git config user.email to %s\n", 
 			cs.SuccessIcon(), scopeDesc, cs.Bold(email))
 	} else {
-		fmt.Fprintf(stderr, "%s No email found. To sync email, run: gh auth refresh -s user:email\n", 
+		fmt.Fprintf(opts.IO.ErrOut, "%s No email found. To sync email, run: gh auth refresh -s user:email\n", 
 			cs.WarningIcon())
 	}
 
 	// Show current configuration
-	fmt.Fprintf(stderr, "\n%s Current Git configuration:\n", cs.Bold("Summary"))
+	fmt.Fprintf(opts.IO.ErrOut, "\n%s Current Git configuration:\n", cs.Bold("Summary"))
 	
 	// Get current configuration using secure Git client
 	nameArgs := []string{"config", scopeFlag, "user.name"}
@@ -187,7 +204,7 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 	if err == nil {
 		currentName, _ := nameCmd.Output()
 		if len(currentName) > 0 {
-			fmt.Fprintf(stderr, "  user.name:  %s\n", cs.Cyan(string(currentName[:len(currentName)-1])))
+			fmt.Fprintf(opts.IO.ErrOut, "  user.name:  %s\n", cs.Cyan(string(currentName[:len(currentName)-1])))
 		}
 	}
 	
@@ -196,7 +213,7 @@ func syncGitConfigRun(opts *SyncGitConfigOptions) error {
 	if err == nil {
 		currentEmail, _ := emailCmd.Output()
 		if len(currentEmail) > 0 {
-			fmt.Fprintf(stderr, "  user.email: %s\n", cs.Cyan(string(currentEmail[:len(currentEmail)-1])))
+			fmt.Fprintf(opts.IO.ErrOut, "  user.email: %s\n", cs.Cyan(string(currentEmail[:len(currentEmail)-1])))
 		}
 	}
 
@@ -212,16 +229,24 @@ func validateGitConfigValue(value string) error {
 	
 	// Check for potentially dangerous characters that could be used for command injection
 	dangerousChars := []string{
-		"\n", "\r",    // Newlines
-		";", "&", "|", // Command separators
-		"`", "$",      // Command substitution
-		"\\",          // Escape sequences
+		"\n", "\r", "\t", // Control characters (newlines, carriage return, tabs)
+		"\x00",           // Null bytes
+		";", "&", "|",    // Command separators
+		"`", "$",         // Command substitution
+		"\\",             // Escape sequences
 	}
 	
 	for _, char := range dangerousChars {
 		if strings.Contains(value, char) {
 			return fmt.Errorf("contains unsafe character: %q", char)
 		}
+	}
+	
+	// Check for other control characters (except tab which is handled above)
+	if strings.ContainsFunc(value, func(r rune) bool {
+		return r < 32 && r != 9 // Allow tab but block other control chars
+	}) {
+		return fmt.Errorf("contains control characters")
 	}
 	
 	// Additional validation: ensure reasonable length (git config values should be reasonable)
