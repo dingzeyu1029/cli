@@ -43,3 +43,14 @@ func CurrentUserID(client *Client, hostname string) (string, error) {
 	err := client.Query(hostname, "UserCurrent", &query, nil)
 	return query.Viewer.ID, err
 }
+
+func CurrentUserNameAndEmail(client *Client, hostname string) (string, string, error) {
+	var query struct {
+		Viewer struct {
+			Name  string
+			Email string
+		}
+	}
+	err := client.Query(hostname, "UserNameAndEmail", &query, nil)
+	return query.Viewer.Name, query.Viewer.Email, err
+}
